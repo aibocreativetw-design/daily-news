@@ -1,4 +1,5 @@
 from html.parser import HTMLParser
+import urllib.robotparser, urllib.error, time
 import concurrent.futures, datetime as dt, email.utils, json, pathlib, re, sys, urllib.request, urllib.parse, xml.etree.ElementTree as ET
 ROOT=pathlib.Path(__file__).resolve().parent; DATA=ROOT/'site'/'news.js'; TZ=dt.timezone(dt.timedelta(hours=8))
 CNA='中央通訊社'; LTN='自由時報'; NHK='NHK NEWS WEB EASY'; DOMAINS={CNA:['cna.com.tw'],LTN:['ltn.com.tw'],NHK:['nhk.or.jp','news.web.nhk','nhkeasier.com']}
@@ -24,7 +25,8 @@ class FeedImages(HTMLParser):
     def handle_starttag(self,tag,attrs):
         if tag=='img':
             a=dict(attrs)
-            if a.get('src'): self.urls.append(a['src'])
+            for key in ('src','data-src','data-original'):
+                if a.get(key): self.urls.append(a[key])
 def thumbnail(item,source,link):
     candidates=[]
     for node in item.iter():
@@ -37,13 +39,86 @@ def thumbnail(item,source,link):
             parser=FeedImages()
             try: parser.feed(node.text); candidates.extend(parser.urls)
             except Exception: pass
-        if name=='image':
-            u=node.findtext('url') or node.get('url') or (node.text or '').strip()
+        if name.lower() in ('image','imageurl','image_url','photo','photourl','picture','pic','picurl','thumbnailurl','cover','coverimage'):
+            u=node.findtext('url') or node.get('url') or node.get('src') or (node.text or '').strip()
             if u: candidates.append(u)
     for u in candidates:
         u=urllib.parse.urljoin(link,u.strip())
         if image_allowed(u,source): return u
     return ''
+# Only public preview links; never download or rehost image files.
+# Respect robots.txt, site restrictions and the same source-domain allowlist.
+PREVIEW_AGENT='DailyNewsPersonalReader'
+PREVIEW_SOURCES={CNA,LTN}
+PREVIEW_LIMIT=100
+PREVIEW_RETRY_HOURS=24
+class PreviewMeta(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True); self.og=[]; self.other=[]
+    def handle_starttag(self,tag,attrs):
+        a=dict(attrs)
+        if tag=='meta':
+            key=(a.get('property') or a.get('name') or a.get('itemprop') or '').lower()
+            value=a.get('content') or ''
+            if key in ('og:image','og:image:url','og:image:secure_url'): self.og.append(value)
+            elif key in ('twitter:image','twitter:image:src','image'): self.other.append(value)
+        if tag=='link' and 'image_src' in (a.get('rel') or '').lower().split():
+            self.other.append(a.get('href') or '')
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,req,fp,code,msg,headers,newurl): return None
+PREVIEW_OPENER=urllib.request.build_opener(NoRedirect())
+def preview_request(url):
+    req=urllib.request.Request(url,headers={'User-Agent':PREVIEW_AGENT+'/1.4','Accept':'text/html,text/plain,*/*;q=0.1'})
+    return PREVIEW_OPENER.open(req,timeout=7)
+def robots_for(origin):
+    rp=urllib.robotparser.RobotFileParser()
+    rp.set_url(origin+'/robots.txt')
+    try:
+        with preview_request(origin+'/robots.txt') as res:
+            raw=res.read(256001)
+            if len(raw)>256000: return None
+            rp.parse(raw.decode('utf-8','replace').splitlines())
+    except urllib.error.HTTPError as e:
+        if e.code not in (404,410): return None
+        rp.parse(['User-agent: *','Disallow:'])
+    except Exception: return None
+    return rp
+def supplement_previews(articles,now):
+    robots={}; last={}; attempts=0; found=0
+    for a in sorted(articles.values(),key=lambda x:x['published'],reverse=True):
+        if attempts>=PREVIEW_LIMIT: break
+        if a['source'] not in PREVIEW_SOURCES or a.get('image'): continue
+        try:
+            if a.get('image_checked') and now-dt.datetime.fromisoformat(a['image_checked'])<dt.timedelta(hours=PREVIEW_RETRY_HOURS): continue
+        except (ValueError,TypeError): pass
+        url=a['url']; p=urllib.parse.urlsplit(url); origin=p.scheme+'://'+p.netloc
+        if not allowed(url,a['source']) or p.port not in (None,443): continue
+        if origin not in robots: robots[origin]=robots_for(origin)
+        rp=robots[origin]
+        if rp is None or not rp.can_fetch(PREVIEW_AGENT,url): continue
+        delay=max(1.0,float(rp.crawl_delay(PREVIEW_AGENT) or 0))
+        rate=rp.request_rate(PREVIEW_AGENT)
+        if rate and rate.requests: delay=max(delay,rate.seconds/rate.requests)
+        if delay>15: continue
+        time.sleep(max(0,delay-(time.monotonic()-last.get(origin,0))))
+        attempts+=1; a['image_checked']=now.isoformat()
+        try:
+            with preview_request(url) as res:
+                if 'html' not in res.headers.get('Content-Type','').lower(): continue
+                raw=res.read(750000)
+                charset=res.headers.get_content_charset() or 'utf-8'
+            parser=PreviewMeta(); parser.feed(raw.decode(charset,'replace'))
+            for value in parser.og+parser.other:
+                u=urllib.parse.urljoin(url,value.strip())
+                path=urllib.parse.urlsplit(u).path.lower()
+                if not value.strip() or not image_allowed(u,a['source']) or re.search(r'logo|favicon|default|placeholder|no[_-]?image|share[_-]?default',path): continue
+                if u==url: continue
+                a['image']=u; a['image_via']='原文分享預覽圖'; found+=1; break
+        except urllib.error.HTTPError as e:
+            if e.code in (403,429,503): robots[origin]=None
+        except Exception: pass
+        finally: last[origin]=time.monotonic()
+    print(f'Preview links: {found}/{attempts} newly found')
 def parse(raw,source,category):
     root=ET.fromstring(raw); out=[]
     for item in root.findall('.//item'):
@@ -89,7 +164,10 @@ def update():
         if key in articles:
             prior=articles[key]
             a={**a,'categories':sorted(set(a['categories']+prior['categories']))}
-            if not a.get('image') and prior.get('image'): a['image']=prior['image']
+            if not a.get('image') and prior.get('image'):
+                a['image']=prior['image']
+                if prior.get('image_via'): a['image_via']=prior['image_via']
+            if prior.get('image_checked') and not a.get('image_checked'): a['image_checked']=prior['image_checked']
         articles[key]=a
     for a in old.get('articles',[]): merge(a)
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
@@ -97,6 +175,7 @@ def update():
             if err: errors.append(err)
             else: ok+=1
             for a in rows: merge(a)
+    if ok: supplement_previews(articles,now)
     result={'articles':sorted(articles.values(),key=lambda a:a['published'],reverse=True),'updated':now.isoformat() if ok else old.get('updated'),'attempted':now.isoformat(),'ok':ok,'total':len(FEEDS),'errors':errors}
     tmp=DATA.with_suffix('.tmp'); tmp.write_text('window.NEWS_DATA = '+json.dumps(result,ensure_ascii=False).replace('\u2028','\\u2028').replace('\u2029','\\u2029')+';\n',encoding='utf-8'); tmp.replace(DATA)
     print(f'{ok}/{len(FEEDS)} feeds; {len(articles)} articles'); return result
