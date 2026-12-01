@@ -84,20 +84,8 @@ def update():
         if not now.date()-dt.timedelta(days=13)<=day.date()<=now.date() or day>now+dt.timedelta(minutes=5): return
         p=urllib.parse.urlsplit(a['url']); key=(a['source'],p.hostname,p.path)
         if a['source']==LTN:
-            m=re.search(r'/(?:breakingnews|paper|article)/(\d+)/?
-        articles[key]=a
-    for a in old.get('articles',[]): merge(a)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        for rows,err in pool.map(fetch,FEEDS):
-            if err: errors.append(err)
-            else: ok+=1
-            for a in rows: merge(a)
-    result={'articles':sorted(articles.values(),key=lambda a:a['published'],reverse=True),'updated':now.isoformat() if ok else old.get('updated'),'attempted':now.isoformat(),'ok':ok,'total':len(FEEDS),'errors':errors}
-    tmp=DATA.with_suffix('.tmp'); tmp.write_text('window.NEWS_DATA = '+json.dumps(result,ensure_ascii=False).replace('\u2028','\\u2028').replace('\u2029','\\u2029')+';\n',encoding='utf-8'); tmp.replace(DATA)
-    print(f'{ok}/{len(FEEDS)} feeds; {len(articles)} articles'); return result
-if __name__=='__main__': sys.exit(0 if update()['ok'] else 1)
-,p.path)
-            if m: key=(a['source'],'paper' if '/paper/' in p.path else 'breakingnews',m.group(1))
+            m=re.search(r'/(breakingnews|paper|article)/(\d+)/?$',p.path)
+            if m: key=(a['source'],'paper' if m.group(1)=='paper' else 'breakingnews',m.group(2))
         if key in articles:
             prior=articles[key]
             a={**a,'categories':sorted(set(a['categories']+prior['categories']))}
