@@ -10,7 +10,7 @@ name: Update and publish news
       - 'update.py'
       - '.github/workflows/news.yml'
   schedule:
-    - cron: '7 23,4,10,14 * * *'
+    - cron: '17 * * * *'
 
 permissions:
   contents: write
