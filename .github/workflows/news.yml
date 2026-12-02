@@ -1,4 +1,3 @@
-
 name: Update and publish news
 
 "on":
@@ -13,9 +12,7 @@ name: Update and publish news
     - cron: '17 * * * *'
 
 permissions:
-  contents: write
-  pages: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: daily-news-pages
@@ -24,30 +21,64 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
+    permissions:
+      contents: write
+      pages: read
+    outputs:
+      artifact_name: ${{ steps.meta.outputs.name }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-
+      - name: Check Python syntax
+        run: python -m py_compile update.py
       - name: Fetch RSS
         run: python update.py
-
       - name: Save history
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add site/news.js
           git diff --cached --quiet || (git commit -m 'Update daily news' && git push)
-
       - uses: actions/configure-pages@v5
-
-      - uses: actions/upload-pages-artifact@v3
+      - name: Set artifact name
+        id: meta
+        run: echo "name=github-pages-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+      - name: Upload website
+        uses: actions/upload-pages-artifact@v4
         with:
+          name: ${{ steps.meta.outputs.name }}
           path: site
 
-      - uses: actions/deploy-pages@v4
-
+  deploy:
+    needs: update
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Verify artifact is available
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ${{ needs.update.outputs.artifact_name }}
+        run: |
+          for attempt in $(seq 1 12); do
+            count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --paginate --jq '.artifacts[] | select(.expired == false) | .name' | grep -Fxc "$ARTIFACT_NAME" || true)
+            if [ "$count" = 1 ]; then exit 0; fi
+            echo "Artifact not visible yet (attempt $attempt)"
+            sleep 10
+          done
+          echo 'Pages artifact was not visible in the Actions API.'
+          exit 1
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+        with:
+          artifact_name: ${{ needs.update.outputs.artifact_name }}
