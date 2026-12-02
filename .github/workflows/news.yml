@@ -9,7 +9,7 @@ name: Update and publish news
       - 'update.py'
       - '.github/workflows/news.yml'
   schedule:
-    - cron: '23 * * * *'
+    - cron: '00 * * * *'
 
 permissions:
   contents: read
